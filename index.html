@@ -18,6 +18,8 @@ textarea{font:inherit;min-height:90px;margin:8px 0}
 <h1>Voice Notes</h1>
 <button id="rec">● Record</button>
 <p id="status" role="status"></p>
+<div class="row"><button id="allT">Transcribe all</button><button id="share">Share notes</button><button id="md">Save .md file</button></div>
+<p><label><input type="checkbox" id="onlyNew" checked> Export only notes not exported before</label></p>
 <div class="row"><button id="backup">Back up all</button><button id="restore">Restore backup</button></div>
 <input id="file" type="file" accept=".json" hidden>
 <main id="list"></main>
@@ -75,7 +77,7 @@ async function render(){
     const el=document.createElement('article'),h=document.createElement('strong'),au=document.createElement('audio'),tx=document.createElement('textarea'),row=document.createElement('div');
     h.textContent=new Date(n.created).toLocaleString();
     au.controls=true; urls.push(au.src=URL.createObjectURL(n.audio));
-    tx.value=n.text; tx.placeholder='Not transcribed yet'; tx.onchange=()=>{n.text=tx.value;put(n)};
+    tx.value=n.text; tx.placeholder='Not transcribed yet'; tx.onchange=()=>{n.text=tx.value;n.exported=false;put(n)};
     row.className='row';
     const stamp=new Date(n.created).toISOString().slice(0,19).replace(/[:T]/g,'-');
     row.append(
@@ -86,14 +88,48 @@ async function render(){
     el.append(h,au,tx,row); return el;
   }));
 }
-async function run(n){
-  say('Preparing (first time downloads the speech model)…');
-  try{
-    const text=await transcribe(n.audio);
-    const current=(await all()).find(x=>x.id===n.id); if(!current)return;
-    current.text=text; await put(current); say(text?'Done':'No speech found'); render();
-  }catch(e){say('Transcription failed: '+e.message+'. Your recording is saved.')}
+let queue=Promise.resolve();
+function run(n){
+  const job=queue.then(async()=>{
+    say('Preparing (first time downloads the speech model)…');
+    try{
+      const text=await transcribe(n.audio);
+      const current=(await all()).find(x=>x.id===n.id); if(!current)return true;
+      current.text=text; current.done=true; current.exported=false; await put(current); say(text?'Done':'No speech found'); await render(); return true;
+    }catch(e){say('Transcription failed: '+e.message+'. Your recording is saved.');return false}
+  });
+  queue=job.catch(()=>{}); return job;
 }
+$('allT').onclick=async()=>{
+  $('allT').disabled=true;
+  const lock=await navigator.wakeLock?.request('screen').catch(()=>null);
+  try{
+    const todo=(await all()).filter(n=>!n.text&&!n.done).sort((a,b)=>a.created-b.created);
+    let i=0;
+    for(const n of todo){
+      $('allT').textContent='Transcribing '+(++i)+' of '+todo.length;
+      if(!await run(n))return;
+    }
+    say(todo.length?'Transcribed '+todo.length+' note(s)':'Nothing left to transcribe');
+  }finally{lock?.release();$('allT').disabled=false;$('allT').textContent='Transcribe all'}
+};
+
+// Markdown export: one heading per spoken note, oldest first
+async function collect(){
+  const notes=(await all()).filter(n=>n.text&&!($('onlyNew').checked&&n.exported)).sort((a,b)=>a.created-b.created);
+  const when=t=>new Date(t).toLocaleString('en-GB',{weekday:'short',day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'});
+  if(!notes.length)say('No transcribed notes to export');
+  return {notes,md:notes.map(n=>'## '+when(n.created)+'\n\n'+n.text+'\n').join('\n')};
+}
+async function mark(notes){for(const n of notes){const c=(await all()).find(x=>x.id===n.id);if(c){c.exported=true;await put(c)}}render()}
+const today=()=>new Date().toLocaleDateString('en-CA');
+$('md').onclick=async()=>{const {notes,md}=await collect();if(!notes.length)return;save(new Blob([md],{type:'text/markdown'}),'voice-notes-'+today()+'.md');await mark(notes);say('Saved '+notes.length+' note(s)')};
+$('share').onclick=async()=>{
+  const {notes,md}=await collect();if(!notes.length)return;
+  if(!navigator.share)return say('Sharing is not available here. Use Save .md file.');
+  try{await navigator.share({title:'Voice notes '+today(),text:md});await mark(notes);say('Shared '+notes.length+' note(s)')}
+  catch(e){if(e.name!=='AbortError')say('Sharing failed: '+e.message)}
+};
 
 let recorder,lock,timer;
 $('rec').onclick=async()=>{
@@ -109,7 +145,7 @@ $('rec').onclick=async()=>{
       $('rec').textContent='● Record';
       const note={id:crypto.randomUUID(),created:started,text:'',audio:new Blob(chunks,{type:recorder.mimeType})};
       try{await put(note)}catch(e){save(note.audio,'unsaved-note.webm');return say('Storage failed, so the audio was downloaded instead.')}
-      navigator.storage?.persist?.(); await render(); run(note);
+      navigator.storage?.persist?.(); await render(); say('Saved. Transcribe it now or later.');
     };
     recorder.start(1000);
     timer=setInterval(()=>{const s=Math.floor((Date.now()-started)/1000);$('rec').textContent='■ Stop  '+Math.floor(s/60)+':'+String(s%60).padStart(2,'0')},250);
@@ -128,7 +164,7 @@ $('file').onchange=async e=>{
   try{
     for(const n of JSON.parse(await e.target.files[0].text())){
       if(!n.audio.startsWith('data:'))throw new Error('not a backup file');
-      await put({id:String(n.id),created:Number(n.created),text:String(n.text),audio:await (await fetch(n.audio)).blob()});
+      await put({id:String(n.id),created:Number(n.created),text:String(n.text),done:!!n.done,exported:!!n.exported,audio:await (await fetch(n.audio)).blob()});
     }
     say('Backup restored');
   }catch(err){say('Restore failed: '+err.message)}
