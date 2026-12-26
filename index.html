@@ -18,8 +18,9 @@ textarea{font:inherit;min-height:90px;margin:8px 0}
 <h1>Voice Notes</h1>
 <button id="rec">● Record</button>
 <p id="status" role="status"></p>
-<div class="row"><button id="allT">Transcribe all</button><button id="share">Share notes</button><button id="md">Save .md file</button></div>
-<p><label><input type="checkbox" id="onlyNew" checked> Export only notes not exported before</label></p>
+<div class="row"><button id="allT">Transcribe all</button><button id="share">Send next note</button><button id="md">Save .md files</button><button id="undo" hidden>Restore sent</button></div>
+<div class="row"><button id="obs">Send all to Obsidian</button><button id="folder">Change folder</button></div>
+<p id="count"></p>
 <div class="row"><button id="backup">Back up all</button><button id="restore">Restore backup</button></div>
 <input id="file" type="file" accept=".json" hidden>
 <main id="list"></main>
@@ -71,13 +72,17 @@ function save(blob,name){const a=document.createElement('a');a.href=URL.createOb
 function button(label,fn){const b=document.createElement('button');b.textContent=label;b.onclick=fn;return b}
 let urls=[];
 async function render(){
-  const notes=(await all()).sort((a,b)=>b.created-a.created);
+  for(const n of await all())if(n.sent&&Date.now()-n.sent>864e5)await store('readwrite',s=>s.delete(n.id));
+  const every=await all(), notes=every.filter(n=>!n.sent).sort((a,b)=>b.created-a.created);
+  const rd=notes.filter(n=>n.text).length;
+  $('count').textContent=rd+' ready to send, '+(notes.length-rd)+' without text';
+  $('undo').hidden=notes.length===every.length;
   urls.forEach(URL.revokeObjectURL); urls=[];
   $('list').replaceChildren(...notes.map(n=>{
     const el=document.createElement('article'),h=document.createElement('strong'),au=document.createElement('audio'),tx=document.createElement('textarea'),row=document.createElement('div');
     h.textContent=new Date(n.created).toLocaleString();
     au.controls=true; urls.push(au.src=URL.createObjectURL(n.audio));
-    tx.value=n.text; tx.placeholder='Not transcribed yet'; tx.onchange=()=>{n.text=tx.value;n.exported=false;put(n)};
+    tx.value=n.text; tx.placeholder='Not transcribed yet'; tx.onchange=async()=>{n.text=tx.value;await put(n);render()};
     row.className='row';
     const stamp=new Date(n.created).toISOString().slice(0,19).replace(/[:T]/g,'-');
     row.append(
@@ -95,7 +100,7 @@ function run(n){
     try{
       const text=await transcribe(n.audio);
       const current=(await all()).find(x=>x.id===n.id); if(!current)return true;
-      current.text=text; current.done=true; current.exported=false; await put(current); say(text?'Done':'No speech found'); await render(); return true;
+      current.text=text; current.done=true; await put(current); say(text?'Done':'No speech found'); await render(); return true;
     }catch(e){say('Transcription failed: '+e.message+'. Your recording is saved.');return false}
   });
   queue=job.catch(()=>{}); return job;
@@ -104,7 +109,7 @@ $('allT').onclick=async()=>{
   $('allT').disabled=true;
   const lock=await navigator.wakeLock?.request('screen').catch(()=>null);
   try{
-    const todo=(await all()).filter(n=>!n.text&&!n.done).sort((a,b)=>a.created-b.created);
+    const todo=(await all()).filter(n=>!n.text&&!n.done&&!n.sent).sort((a,b)=>a.created-b.created);
     let i=0;
     for(const n of todo){
       $('allT').textContent='Transcribing '+(++i)+' of '+todo.length;
@@ -114,21 +119,57 @@ $('allT').onclick=async()=>{
   }finally{lock?.release();$('allT').disabled=false;$('allT').textContent='Transcribe all'}
 };
 
-// Markdown export: one heading per spoken note, oldest first
-async function collect(){
-  const notes=(await all()).filter(n=>n.text&&!($('onlyNew').checked&&n.exported)).sort((a,b)=>a.created-b.created);
-  const when=t=>new Date(t).toLocaleString('en-GB',{weekday:'short',day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'});
-  if(!notes.length)say('No transcribed notes to export');
-  return {notes,md:notes.map(n=>'## '+when(n.created)+'\n\n'+n.text+'\n').join('\n')};
-}
-async function mark(notes){for(const n of notes){const c=(await all()).find(x=>x.id===n.id);if(c){c.exported=true;await put(c)}}render()}
-const today=()=>new Date().toLocaleDateString('en-CA');
-$('md').onclick=async()=>{const {notes,md}=await collect();if(!notes.length)return;save(new Blob([md],{type:'text/markdown'}),'voice-notes-'+today()+'.md');await mark(notes);say('Saved '+notes.length+' note(s)')};
+// Sending: one share or one file per spoken note. Sent notes are hidden, then erased after 24 hours.
+const when=t=>new Date(t).toLocaleString('en-GB',{weekday:'short',day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'});
+const fileName=t=>'Voice note '+new Date(t).toLocaleString('sv-SE').replace(/:/g,'.');
+const markdown=n=>'## '+when(n.created)+'\n\n'+n.text+'\n';
+const ready=async()=>(await all()).filter(n=>n.text&&!n.sent).sort((a,b)=>a.created-b.created);
+async function remove(n){const c=(await all()).find(x=>x.id===n.id);if(c){c.sent=Date.now();await put(c)}await render()}
 $('share').onclick=async()=>{
-  const {notes,md}=await collect();if(!notes.length)return;
-  if(!navigator.share)return say('Sharing is not available here. Use Save .md file.');
-  try{await navigator.share({title:'Voice notes '+today(),text:md});await mark(notes);say('Shared '+notes.length+' note(s)')}
-  catch(e){if(e.name!=='AbortError')say('Sharing failed: '+e.message)}
+  const n=(await ready())[0];
+  if(!n)return say('No transcribed notes to send. Tap Transcribe all first.');
+  if(!navigator.share)return say('Sharing is not available here. Use Save .md files.');
+  try{await navigator.share({title:fileName(n.created),text:markdown(n)});await remove(n);say('Sent and removed. '+(await ready()).length+' left to send.')}
+  catch(e){say(e.name==='AbortError'?'Not sent. The note is still here.':'Sharing failed: '+e.message)}
+};
+$('md').onclick=async()=>{
+  const notes=await ready();
+  if(!notes.length)return say('No transcribed notes to save. Tap Transcribe all first.');
+  for(const n of notes){save(new Blob([markdown(n)],{type:'text/markdown'}),fileName(n.created)+'.md');await new Promise(r=>setTimeout(r,500));await remove(n)}
+  say('Saved '+notes.length+' file(s). Check Downloads; Restore sent brings them back if any are missing.');
+};
+$('undo').onclick=async()=>{for(const n of await all())if(n.sent){delete n.sent;await put(n)}say('Restored');render()};
+
+// One tap: write every ready note as its own file into a folder inside the Obsidian vault
+const fdb=new Promise((ok,no)=>{const r=indexedDB.open('voice-folder',1);r.onupgradeneeded=()=>r.result.createObjectStore('f');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+let folder;
+fdb.then(d=>{const r=d.transaction('f').objectStore('f').get('dir');r.onsuccess=()=>folder=r.result});
+async function pick(){
+  if(!window.showDirectoryPicker){say('This browser cannot write to folders. Update Chrome, or use Save .md files.');return null}
+  try{folder=await showDirectoryPicker({id:'vault',mode:'readwrite'})}catch(e){say(e.name==='AbortError'?'No folder chosen.':'Cannot open folder: '+e.message);return null}
+  (await fdb).transaction('f','readwrite').objectStore('f').put(folder,'dir');
+  return folder;
+}
+async function freeName(dir,base){
+  for(let i=1;;i++){
+    const name=base+(i>1?' '+i:'')+'.md';
+    try{await dir.getFileHandle(name)}catch(e){if(e.name==='NotFoundError')return name;throw e}
+  }
+}
+$('folder').onclick=async()=>{const d=await pick();if(d)say('Notes will be saved in "'+d.name+'".')};
+$('obs').onclick=async()=>{
+  const dir=folder||await pick(); if(!dir)return;
+  $('obs').disabled=true; let count=0;
+  try{
+    if(dir.requestPermission&&await dir.requestPermission({mode:'readwrite'})!=='granted')return say('Folder access was not allowed. Nothing was removed.');
+    for(const n of await ready()){
+      const w=await (await dir.getFileHandle(await freeName(dir,fileName(n.created)),{create:true})).createWritable();
+      await w.write(markdown(n)); await w.close();
+      await remove(n); count++;
+    }
+    say(count?'Saved '+count+' separate note(s) to "'+dir.name+'".':'No transcribed notes to send. Tap Transcribe all first.');
+  }catch(e){say('Saved '+count+', then failed: '+e.message+'. Unsent notes are still here. Try Change folder.')}
+  finally{$('obs').disabled=false}
 };
 
 let recorder,lock,timer;
@@ -156,7 +197,7 @@ $('rec').onclick=async()=>{
 };
 
 $('backup').onclick=async()=>{
-  const notes=await Promise.all((await all()).map(async n=>({...n,audio:await new Promise(ok=>{const r=new FileReader();r.onload=()=>ok(r.result);r.readAsDataURL(n.audio)})})));
+  const notes=await Promise.all((await all()).filter(n=>!n.sent).map(async n=>({...n,audio:await new Promise(ok=>{const r=new FileReader();r.onload=()=>ok(r.result);r.readAsDataURL(n.audio)})})));
   save(new Blob([JSON.stringify(notes)],{type:'application/json'}),'voice-notes-backup.json');
 };
 $('restore').onclick=()=>$('file').click();
@@ -164,7 +205,7 @@ $('file').onchange=async e=>{
   try{
     for(const n of JSON.parse(await e.target.files[0].text())){
       if(!n.audio.startsWith('data:'))throw new Error('not a backup file');
-      await put({id:String(n.id),created:Number(n.created),text:String(n.text),done:!!n.done,exported:!!n.exported,audio:await (await fetch(n.audio)).blob()});
+      await put({id:String(n.id),created:Number(n.created),text:String(n.text),done:!!n.done,audio:await (await fetch(n.audio)).blob()});
     }
     say('Backup restored');
   }catch(err){say('Restore failed: '+err.message)}
