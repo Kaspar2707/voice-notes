@@ -19,8 +19,8 @@ textarea{font:inherit;min-height:90px;margin:8px 0}
 <button id="rec">● Record</button>
 <p id="status" role="status"></p>
 <div class="row"><button id="allT">Transcribe all</button><button id="share">Send next note</button><button id="md">Save .md files</button><button id="undo" hidden>Restore sent</button></div>
-<div class="row"><button id="obs">Send all to Obsidian</button><button id="folder">Change folder</button></div>
 <p id="count"></p>
+<div id="ask" hidden><p id="askText"></p><div class="row"><button id="yes">Yes, delete it</button><button id="no">No, keep it</button></div></div>
 <div class="row"><button id="backup">Back up all</button><button id="restore">Restore backup</button></div>
 <input id="file" type="file" accept=".json" hidden>
 <main id="list"></main>
@@ -77,6 +77,7 @@ async function render(){
   const rd=notes.filter(n=>n.text).length;
   $('count').textContent=rd+' ready to send, '+(notes.length-rd)+' without text';
   $('undo').hidden=notes.length===every.length;
+  showAsk();
   urls.forEach(URL.revokeObjectURL); urls=[];
   $('list').replaceChildren(...notes.map(n=>{
     const el=document.createElement('article'),h=document.createElement('strong'),au=document.createElement('audio'),tx=document.createElement('textarea'),row=document.createElement('div');
@@ -125,13 +126,34 @@ const fileName=t=>'Voice note '+new Date(t).toLocaleString('sv-SE').replace(/:/g
 const markdown=n=>'## '+when(n.created)+'\n\n'+n.text+'\n';
 const ready=async()=>(await all()).filter(n=>n.text&&!n.sent).sort((a,b)=>a.created-b.created);
 async function remove(n){const c=(await all()).find(x=>x.id===n.id);if(c){c.sent=Date.now();await put(c)}await render()}
+// Android does not reliably report whether a share arrived, so the person confirms before deleting
+let sharing=false;
+const pending=()=>{try{return localStorage.getItem('pending')}catch{return window.pendingId||null}};
+const setPending=id=>{window.pendingId=id;try{id?localStorage.setItem('pending',id):localStorage.removeItem('pending')}catch{}};
+async function showAsk(){
+  const n=(await ready()).find(x=>x.id===pending());
+  $('ask').hidden=!n; $('share').disabled=!!n;
+  if(n)$('askText').textContent='Did this arrive in Notes? "'+n.text.slice(0,60)+(n.text.length>60?'…':'')+'"';
+}
 $('share').onclick=async()=>{
   const n=(await ready())[0];
   if(!n)return say('No transcribed notes to send. Tap Transcribe all first.');
   if(!navigator.share)return say('Sharing is not available here. Use Save .md files.');
-  try{await navigator.share({title:fileName(n.created),text:markdown(n)});await remove(n);say('Sent and removed. '+(await ready()).length+' left to send.')}
-  catch(e){say(e.name==='AbortError'?'Not sent. The note is still here.':'Sharing failed: '+e.message)}
+  sharing=true;
+  navigator.share({title:fileName(n.created),text:markdown(n)})
+    .catch(e=>{if(e.name!=='AbortError')say('Sharing failed: '+e.message+'. Close and reopen the app.')})
+    .finally(()=>sharing=false);
+  setPending(n.id); showAsk();
 };
+async function answer(yes){
+  const id=pending(); setPending(null);
+  if(yes&&id)await store('readwrite',s=>s.delete(id));
+  if(sharing)return location.reload(); // clears a share that never reported back
+  await render(); say(yes?'Deleted. '+(await ready()).length+' left to send.':'Kept.');
+}
+$('yes').onclick=()=>answer(true);
+$('no').onclick=()=>answer(false);
+
 $('md').onclick=async()=>{
   const notes=await ready();
   if(!notes.length)return say('No transcribed notes to save. Tap Transcribe all first.');
@@ -139,38 +161,6 @@ $('md').onclick=async()=>{
   say('Saved '+notes.length+' file(s). Check Downloads; Restore sent brings them back if any are missing.');
 };
 $('undo').onclick=async()=>{for(const n of await all())if(n.sent){delete n.sent;await put(n)}say('Restored');render()};
-
-// One tap: write every ready note as its own file into a folder inside the Obsidian vault
-const fdb=new Promise((ok,no)=>{const r=indexedDB.open('voice-folder',1);r.onupgradeneeded=()=>r.result.createObjectStore('f');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
-let folder;
-fdb.then(d=>{const r=d.transaction('f').objectStore('f').get('dir');r.onsuccess=()=>folder=r.result});
-async function pick(){
-  if(!window.showDirectoryPicker){say('This browser cannot write to folders. Update Chrome, or use Save .md files.');return null}
-  try{folder=await showDirectoryPicker({id:'vault',mode:'readwrite'})}catch(e){say(e.name==='AbortError'?'No folder chosen.':'Cannot open folder: '+e.message);return null}
-  (await fdb).transaction('f','readwrite').objectStore('f').put(folder,'dir');
-  return folder;
-}
-async function freeName(dir,base){
-  for(let i=1;;i++){
-    const name=base+(i>1?' '+i:'')+'.md';
-    try{await dir.getFileHandle(name)}catch(e){if(e.name==='NotFoundError')return name;throw e}
-  }
-}
-$('folder').onclick=async()=>{const d=await pick();if(d)say('Notes will be saved in "'+d.name+'".')};
-$('obs').onclick=async()=>{
-  const dir=folder||await pick(); if(!dir)return;
-  $('obs').disabled=true; let count=0;
-  try{
-    if(dir.requestPermission&&await dir.requestPermission({mode:'readwrite'})!=='granted')return say('Folder access was not allowed. Nothing was removed.');
-    for(const n of await ready()){
-      const w=await (await dir.getFileHandle(await freeName(dir,fileName(n.created)),{create:true})).createWritable();
-      await w.write(markdown(n)); await w.close();
-      await remove(n); count++;
-    }
-    say(count?'Saved '+count+' separate note(s) to "'+dir.name+'".':'No transcribed notes to send. Tap Transcribe all first.');
-  }catch(e){say('Saved '+count+', then failed: '+e.message+'. Unsent notes are still here. Try Change folder.')}
-  finally{$('obs').disabled=false}
-};
 
 let recorder,lock,timer;
 $('rec').onclick=async()=>{
