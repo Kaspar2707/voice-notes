@@ -15,12 +15,11 @@ audio,textarea{width:100%;box-sizing:border-box}
 textarea{font:inherit;min-height:90px;margin:8px 0}
 .row{display:flex;gap:8px;flex-wrap:wrap}
 </style></head><body>
-<h1>Voice Notes</h1>
+<h1>Voice Notes <small style="font-size:14px;opacity:.6">v7.0</small></h1>
 <button id="rec">● Record</button>
 <p id="status" role="status"></p>
 <div class="row"><button id="allT">Transcribe all</button><button id="share">Send next note</button><button id="md">Save .md files</button><button id="undo" hidden>Restore sent</button></div>
 <p id="count"></p>
-<div id="ask" hidden><p id="askText"></p><div class="row"><button id="yes">Yes, delete it</button><button id="no">No, keep it</button></div></div>
 <div class="row"><button id="backup">Back up all</button><button id="restore">Restore backup</button></div>
 <input id="file" type="file" accept=".json" hidden>
 <main id="list"></main>
@@ -77,7 +76,7 @@ async function render(){
   const rd=notes.filter(n=>n.text).length;
   $('count').textContent=rd+' ready to send, '+(notes.length-rd)+' without text';
   $('undo').hidden=notes.length===every.length;
-  showAsk();
+  $('undo').textContent='Restore sent ('+(every.length-notes.length)+')';
   urls.forEach(URL.revokeObjectURL); urls=[];
   $('list').replaceChildren(...notes.map(n=>{
     const el=document.createElement('article'),h=document.createElement('strong'),au=document.createElement('audio'),tx=document.createElement('textarea'),row=document.createElement('div');
@@ -126,33 +125,25 @@ const fileName=t=>'Voice note '+new Date(t).toLocaleString('sv-SE').replace(/:/g
 const markdown=n=>'## '+when(n.created)+'\n\n'+n.text+'\n';
 const ready=async()=>(await all()).filter(n=>n.text&&!n.sent).sort((a,b)=>a.created-b.created);
 async function remove(n){const c=(await all()).find(x=>x.id===n.id);if(c){c.sent=Date.now();await put(c)}await render()}
-// Android does not reliably report whether a share arrived, so the person confirms before deleting
+// A note leaves the list as soon as Send is tapped, and can be restored for 24 hours
 let sharing=false;
-const pending=()=>{try{return localStorage.getItem('pending')}catch{return window.pendingId||null}};
-const setPending=id=>{window.pendingId=id;try{id?localStorage.setItem('pending',id):localStorage.removeItem('pending')}catch{}};
-async function showAsk(){
-  const n=(await ready()).find(x=>x.id===pending());
-  $('ask').hidden=!n; $('share').disabled=!!n;
-  if(n)$('askText').textContent='Did this arrive in Notes? "'+n.text.slice(0,60)+(n.text.length>60?'…':'')+'"';
-}
 $('share').onclick=async()=>{
+  if(sharing)return location.reload(); // clears a share that never reported back
   const n=(await ready())[0];
   if(!n)return say('No transcribed notes to send. Tap Transcribe all first.');
   if(!navigator.share)return say('Sharing is not available here. Use Save .md files.');
   sharing=true;
-  navigator.share({title:fileName(n.created),text:markdown(n)})
-    .catch(e=>{if(e.name!=='AbortError')say('Sharing failed: '+e.message+'. Close and reopen the app.')})
-    .finally(()=>sharing=false);
-  setPending(n.id); showAsk();
+  const shared=navigator.share({title:fileName(n.created),text:markdown(n)});
+  const removed=remove(n);
+  removed.then(async()=>say('Removed from the list. '+(await ready()).length+' left to send.'));
+  shared.catch(async e=>{
+    if(e.name==='AbortError')return; // cancelled, or Android reported it that way: Restore brings it back
+    await removed; await restore(n.id); say('Sharing failed, so the note was put back. '+e.message);
+  }).finally(()=>sharing=false);
 };
-async function answer(yes){
-  const id=pending(); setPending(null);
-  if(yes&&id)await store('readwrite',s=>s.delete(id));
-  if(sharing)return location.reload(); // clears a share that never reported back
-  await render(); say(yes?'Deleted. '+(await ready()).length+' left to send.':'Kept.');
-}
-$('yes').onclick=()=>answer(true);
-$('no').onclick=()=>answer(false);
+// Coming back to the app with a share still open: reload so the next Send works
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')setTimeout(()=>sharing?location.reload():render(),1500)});
+async function restore(id){const c=(await all()).find(x=>x.id===id);if(c){delete c.sent;await put(c)}await render()}
 
 $('md').onclick=async()=>{
   const notes=await ready();
@@ -160,7 +151,12 @@ $('md').onclick=async()=>{
   for(const n of notes){save(new Blob([markdown(n)],{type:'text/markdown'}),fileName(n.created)+'.md');await new Promise(r=>setTimeout(r,500));await remove(n)}
   say('Saved '+notes.length+' file(s). Check Downloads; Restore sent brings them back if any are missing.');
 };
-$('undo').onclick=async()=>{for(const n of await all())if(n.sent){delete n.sent;await put(n)}say('Restored');render()};
+$('undo').onclick=async()=>{
+  await render(); // erases anything older than 24 hours first
+  const last=(await all()).filter(n=>n.sent).sort((a,b)=>b.sent-a.sent)[0];
+  if(!last)return say('Nothing to restore.');
+  await restore(last.id); say('Restored the last sent note.');
+};
 
 let recorder,lock,timer;
 $('rec').onclick=async()=>{
